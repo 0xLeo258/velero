@@ -19,9 +19,12 @@ package azure
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	_ "github.com/Azure/azure-sdk-for-go/sdk/azcore/arm/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
@@ -29,6 +32,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 const (
@@ -231,9 +235,7 @@ func exchangeStorageAccountAccessKey(bslCfg, creds map[string]string) (string, e
 	}
 
 	expand := "kerb"
-	resp, err := client.ListKeys(context.Background(), resourceGroup, storageAccount, &armstorage.AccountsClientListKeysOptions{
-		Expand: &expand,
-	})
+	resp, err := listKeysWithRetry(client, resourceGroup, storageAccount, expand)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to list storage account access keys")
 	}
@@ -246,6 +248,57 @@ func exchangeStorageAccountAccessKey(bslCfg, creds map[string]string) (string, e
 		}
 	}
 	return "", errors.New("no storage key with Full permissions found")
+}
+
+// listKeysWithRetry calls ListKeys with an application-level retry on top of the
+// azcore SDK's built-in retry. The SDK already retries 408/429/5xx and transport
+// errors; this layer additionally tolerates short-lived 401/403/404 responses
+// caused by RBAC propagation lag or eventual consistency right after the storage
+// account is created.
+func listKeysWithRetry(client *armstorage.AccountsClient, resourceGroup, storageAccount, expand string) (armstorage.AccountsClientListKeysResponse, error) {
+	backoff := wait.Backoff{
+		Duration: 2 * time.Second,
+		Factor:   2.0,
+		Jitter:   0.1,
+		Steps:    4,
+		Cap:      30 * time.Second,
+	}
+
+	var resp armstorage.AccountsClientListKeysResponse
+	var lastErr error
+	waitErr := wait.ExponentialBackoff(backoff, func() (bool, error) {
+		var callErr error
+		resp, callErr = client.ListKeys(context.Background(), resourceGroup, storageAccount, &armstorage.AccountsClientListKeysOptions{
+			Expand: &expand,
+		})
+		if callErr == nil {
+			return true, nil
+		}
+		lastErr = callErr
+		if isRetryableListKeysErr(callErr) {
+			return false, nil
+		}
+		return false, callErr
+	})
+	if waitErr == nil {
+		return resp, nil
+	}
+	if lastErr != nil {
+		return resp, lastErr
+	}
+	return resp, waitErr
+}
+
+func isRetryableListKeysErr(err error) bool {
+	var respErr *azcore.ResponseError
+	if !errors.As(err, &respErr) {
+		return false
+	}
+	switch respErr.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return true
+	}
+	return false
 }
 
 // new a management client for the storage account

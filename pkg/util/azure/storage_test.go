@@ -17,10 +17,13 @@ limitations under the License.
 package azure
 
 import (
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -196,6 +199,26 @@ func Test_exchangeStorageAccountAccessKey(t *testing.T) {
 	}
 	_, err = exchangeStorageAccountAccessKey(bslCfg, creds)
 	require.Error(t, err)
+}
+
+func Test_isRetryableListKeysErr(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"401 unauthorized", &azcore.ResponseError{StatusCode: http.StatusUnauthorized}, true},
+		{"403 forbidden", &azcore.ResponseError{StatusCode: http.StatusForbidden}, true},
+		{"404 not found", &azcore.ResponseError{StatusCode: http.StatusNotFound}, true},
+		{"500 server error", &azcore.ResponseError{StatusCode: http.StatusInternalServerError}, false},
+		{"400 bad request", &azcore.ResponseError{StatusCode: http.StatusBadRequest}, false},
+		{"non-response error", errors.New("boom"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isRetryableListKeysErr(tc.err))
+		})
+	}
 }
 
 func Test_newStorageAccountManagemenClient(t *testing.T) {
